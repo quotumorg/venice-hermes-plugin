@@ -491,6 +491,141 @@ def test_usage_cost_is_estimated_from_live_rates(
     assert cost.pricing_version == "venice-models-api"
 
 
+_LONG_CONTEXT_MODEL = {
+    "id": "long-context-model",
+    "type": "text",
+    "model_spec": {
+        "capabilities": {"supportsFunctionCalling": True},
+        "pricing": {
+            "input": {"usd": 0.5, "diem": 0.5},
+            "output": {"usd": 2, "diem": 2},
+            "cache_input": {"usd": 0.05, "diem": 0.05},
+            "cache_write": {"usd": 0.625, "diem": 0.625},
+            # No extended cache_write, so the base rate applies above the
+            # threshold too.
+            "extended": {
+                "context_token_threshold": 256_000,
+                "input": {"usd": 1.5, "diem": 1.5},
+                "output": {"usd": 6, "diem": 6},
+                "cache_input": {"usd": 0.15, "diem": 0.15},
+            },
+        },
+    },
+}
+
+
+def test_extended_pricing_is_kept_from_the_catalog(plugin) -> None:
+    module = plugin.module
+    _seed(module, _LONG_CONTEXT_MODEL)
+
+    assert module._catalogs[module.venice.base_url].models["long-context-model"][
+        "pricing"
+    ] == {
+        "prompt": "0.0000005",
+        "completion": "0.000002",
+        "cache_read": "0.00000005",
+        "cache_write": "0.000000625",
+        "extended": {
+            "context_token_threshold": 256_000,
+            "prompt": "0.0000015",
+            "completion": "0.000006",
+            "cache_read": "0.00000015",
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "extended",
+    [
+        {"input": {"usd": 1.5}, "output": {"usd": 6}},
+        {"context_token_threshold": 0, "input": {"usd": 1.5}, "output": {"usd": 6}},
+        {"context_token_threshold": "256000", "input": {"usd": 1.5}},
+        {"context_token_threshold": True, "input": {"usd": 1.5}},
+        [256_000],
+    ],
+)
+def test_extended_pricing_without_a_usable_threshold_is_ignored(
+    plugin, extended: Any
+) -> None:
+    module = plugin.module
+    _seed(
+        module,
+        {
+            "id": "odd-model",
+            "type": "text",
+            "model_spec": {
+                "pricing": {
+                    "input": {"usd": 0.5},
+                    "output": {"usd": 2},
+                    "extended": extended,
+                }
+            },
+        },
+    )
+
+    assert module._catalogs[module.venice.base_url].models["odd-model"]["pricing"] == {
+        "prompt": "0.0000005",
+        "completion": "0.000002",
+    }
+
+
+@pytest.mark.parametrize(
+    ("input_tokens", "cache_read_tokens", "cache_write_tokens", "amount"),
+    [
+        # Below the threshold; output tokens do not count toward it:
+        # 0.2 × $0.50 + 0.1 × $2
+        (200_000, 0, 0, "0.3"),
+        # At the threshold: 0.2 × $0.50 + 0.056 × $0.05 + 0.1 × $2
+        (200_000, 56_000, 0, "0.3028"),
+        # Above it, counting cache reads: 0.2 × $1.50 + 0.1 × $0.15 + 0.1 × $6
+        (200_000, 100_000, 0, "0.915"),
+        # Above it, cache writes keep the base rate:
+        # 0.3 × $1.50 + 0.01 × $0.625 + 0.1 × $6
+        (300_000, 0, 10_000, "1.05625"),
+    ],
+)
+def test_usage_cost_uses_extended_rates_above_the_threshold(
+    plugin,
+    monkeypatch: pytest.MonkeyPatch,
+    input_tokens: int,
+    cache_read_tokens: int,
+    cache_write_tokens: int,
+    amount: str,
+) -> None:
+    module = plugin.module
+    _install_cost_result(monkeypatch)
+    _seed(module, _LONG_CONTEXT_MODEL)
+    usage = types.SimpleNamespace(
+        input_tokens=input_tokens,
+        output_tokens=100_000,
+        cache_read_tokens=cache_read_tokens,
+        cache_write_tokens=cache_write_tokens,
+    )
+
+    cost = module.venice.get_usage_cost("long-context-model", usage)
+
+    assert cost.amount_usd == Decimal(amount)
+
+
+def test_usage_cost_without_extended_rates_ignores_prompt_size(
+    plugin, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = plugin.module
+    _install_cost_result(monkeypatch)
+    _seed(module, _EFFORT_MODEL)
+    usage = types.SimpleNamespace(
+        input_tokens=200_000,
+        output_tokens=100_000,
+        cache_read_tokens=100_000,
+        cache_write_tokens=0,
+    )
+
+    cost = module.venice.get_usage_cost("effort-model", usage)
+
+    # 0.2 × $0.70 + 0.1 × $0.35 + 0.1 × $2.80
+    assert cost.amount_usd == Decimal("0.455")
+
+
 def test_usage_cost_is_left_to_hermes_when_unknown(
     plugin, monkeypatch: pytest.MonkeyPatch
 ) -> None:

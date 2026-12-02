@@ -161,17 +161,8 @@ def _price_per_token(value: Any) -> str | None:
     return format(price, "f")
 
 
-def _parse_pricing(model_spec: dict[str, Any]) -> dict[str, str]:
-    """Extract per-token pricing from a model's ``model_spec.pricing`` block.
-
-    Maps Venice's price keys onto ``prompt`` / ``completion`` /
-    ``cache_read`` / ``cache_write``. Returns an empty dict when no pricing
-    is present.
-    """
-    raw_pricing = model_spec.get("pricing")
-    if not isinstance(raw_pricing, dict):
-        return {}
-
+def _parse_rates(raw_pricing: dict[str, Any]) -> dict[str, str]:
+    """Map one Venice price block's per-million rates onto per-token rates."""
     key_map = {
         "input": "prompt",
         "output": "completion",
@@ -184,6 +175,31 @@ def _parse_pricing(model_spec: dict[str, Any]) -> dict[str, str]:
         value = _price_per_token(raw_pricing.get(source))
         if value is not None:
             pricing[target] = value
+    return pricing
+
+
+def _parse_pricing(model_spec: dict[str, Any]) -> dict[str, Any]:
+    """Extract per-token pricing from a model's ``model_spec.pricing`` block.
+
+    Maps Venice's price keys onto ``prompt`` / ``completion`` /
+    ``cache_read`` / ``cache_write``. A long-context ``extended`` block is
+    kept under ``extended`` with its ``context_token_threshold`` and its
+    rates mapped the same way. Returns an empty dict when no pricing is
+    present.
+    """
+    raw_pricing = model_spec.get("pricing")
+    if not isinstance(raw_pricing, dict):
+        return {}
+
+    pricing: dict[str, Any] = dict(_parse_rates(raw_pricing))
+    extended = raw_pricing.get("extended")
+    if isinstance(extended, dict) and _is_positive_int(
+        extended.get("context_token_threshold")
+    ):
+        pricing["extended"] = {
+            "context_token_threshold": extended["context_token_threshold"],
+            **_parse_rates(extended),
+        }
     return pricing
 
 
@@ -335,12 +351,30 @@ def _model_capabilities(
     return result
 
 
-def _usage_cost_usd(pricing: dict[str, str], usage: Any) -> Decimal | None:
+def _usage_cost_usd(pricing: dict[str, Any], usage: Any) -> Decimal | None:
     """Price one response's token usage from per-token rates, as Hermes does.
+
+    When the prompt (input, cache-read and cache-write tokens, Hermes's
+    ``prompt_tokens``) is larger than the model's extended
+    ``context_token_threshold``, the extended rates apply to the whole
+    request; a rate the extended block lacks keeps its base value.
 
     Returns ``None`` when tokens of some kind were used but the model has no
     rate for them, so the cost reads as unknown rather than too low.
     """
+    extended = pricing.get("extended")
+    if extended:
+        prompt_tokens = sum(
+            getattr(usage, tokens_field, 0) or 0
+            for tokens_field in (
+                "input_tokens",
+                "cache_read_tokens",
+                "cache_write_tokens",
+            )
+        )
+        if prompt_tokens > extended["context_token_threshold"]:
+            pricing = {**pricing, **extended}
+
     amount = Decimal(0)
     for tokens_field, rate_key in (
         ("input_tokens", "prompt"),
