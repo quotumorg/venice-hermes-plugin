@@ -168,7 +168,6 @@ def _parse_rates(raw_pricing: dict[str, Any]) -> dict[str, str]:
         "output": "completion",
         "cache_input": "cache_read",
         "cache_write": "cache_write",
-        "cache_output": "cache_write",
     }
     pricing: dict[str, str] = {}
     for source, target in key_map.items():

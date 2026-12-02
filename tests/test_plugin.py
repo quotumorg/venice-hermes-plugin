@@ -569,6 +569,29 @@ def test_extended_pricing_without_a_usable_threshold_is_ignored(
     }
 
 
+def test_cache_write_rate_comes_only_from_cache_write(plugin) -> None:
+    module = plugin.module
+    _seed(
+        module,
+        {
+            "id": "cache-model",
+            "type": "text",
+            "model_spec": {
+                "pricing": {
+                    "input": {"usd": 1},
+                    "output": {"usd": 2},
+                    "cache_write": {"usd": 1.25},
+                    "cache_output": {"usd": 9},
+                }
+            },
+        },
+    )
+
+    assert module._catalogs[module.venice.base_url].models["cache-model"][
+        "pricing"
+    ] == {"prompt": "0.000001", "completion": "0.000002", "cache_write": "0.00000125"}
+
+
 @pytest.mark.parametrize(
     ("input_tokens", "cache_read_tokens", "cache_write_tokens", "amount"),
     [
