@@ -355,40 +355,49 @@ def _usage_cost_usd(pricing: dict[str, Any], usage: Any) -> Decimal | None:
 
     When the prompt (input, cache-read and cache-write tokens, Hermes's
     ``prompt_tokens``) is larger than the model's extended
-    ``context_token_threshold``, the extended rates apply to the whole
-    request; a rate the extended block lacks keeps its base value.
+    ``context_token_threshold``, only the extended rates apply, to the whole
+    request.
 
-    Returns ``None`` when tokens of some kind were used but the model has no
-    rate for them, so the cost reads as unknown rather than too low.
+    Returns ``None`` when tokens of some kind were used but the applicable
+    rates have none for them, or when a token count is not a number, so the
+    cost reads as unknown rather than too low.
     """
-    extended = pricing.get("extended")
-    if extended:
-        prompt_tokens = sum(
-            getattr(usage, tokens_field, 0) or 0
-            for tokens_field in (
-                "input_tokens",
-                "cache_read_tokens",
-                "cache_write_tokens",
-            )
-        )
-        if prompt_tokens > extended["context_token_threshold"]:
-            pricing = {**pricing, **extended}
-
-    amount = Decimal(0)
-    for tokens_field, rate_key in (
+    fields = (
         ("input_tokens", "prompt"),
         ("output_tokens", "completion"),
         ("cache_read_tokens", "cache_read"),
         ("cache_write_tokens", "cache_write"),
-    ):
-        tokens = getattr(usage, tokens_field, 0) or 0
+    )
+    try:
+        tokens = {
+            tokens_field: Decimal(getattr(usage, tokens_field, 0) or 0)
+            for tokens_field, _ in fields
+        }
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    if not all(count.is_finite() for count in tokens.values()):
+        return None
+
+    extended = pricing.get("extended")
+    if extended:
+        prompt_tokens = (
+            tokens["input_tokens"]
+            + tokens["cache_read_tokens"]
+            + tokens["cache_write_tokens"]
+        )
+        if prompt_tokens > extended["context_token_threshold"]:
+            pricing = extended
+
+    amount = Decimal(0)
+    for tokens_field, rate_key in fields:
+        count = tokens[tokens_field]
         rate = pricing.get(rate_key)
         if rate is None:
-            if tokens:
+            if count:
                 return None
             continue
         try:
-            amount += Decimal(tokens) * Decimal(rate)
+            amount += count * Decimal(rate)
         except (InvalidOperation, TypeError, ValueError):
             return None
     return amount
